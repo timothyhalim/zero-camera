@@ -57,24 +57,32 @@ def write_params(doc, p):
 
 
 def read_orient():
+    """Mirror/flip and night mode from /etc/aiqd.conf (aiqd's startup commands)."""
+    p = {"mirror": False, "flip": False, "night": False}
     try:
         for line in CONF.read_text().splitlines():
             w = line.split()
             if len(w) == 3 and w[0] == "mirrorflip":
-                return {"mirror": w[1] == "1", "flip": w[2] == "1"}
+                p["mirror"], p["flip"] = w[1] == "1", w[2] == "1"
+            elif len(w) == 2 and w[0] == "night":
+                p["night"] = w[1] == "1"
     except FileNotFoundError:
         pass
-    return {"mirror": False, "flip": False}
+    return p
 
 
 def check_orient(p):
-    for k in ("mirror", "flip"):
+    for k in ("mirror", "flip", "night"):
         if not isinstance(p.get(k), bool):
             raise ValueError(f"{k} must be true/false")
 
 
 def mf_cmd(p):
     return f"mirrorflip {int(p['mirror'])} {int(p['flip'])}"
+
+
+def conf_text(p):
+    return f"{mf_cmd(p)}\nnight {int(p['night'])}\n"
 
 
 def all_params():
@@ -112,6 +120,7 @@ def apply_live(p):
         aiqd(f"{k} {p[k]}")
     aiqd("wb auto" if p["wb_auto"] else f"wb manual {p['wb_r']} {p['wb_b']}")
     aiqd(mf_cmd(p))
+    aiqd(f"night {int(p['night'])}")
 
 
 PAGE = """<!doctype html><html><head><meta charset=utf-8>
@@ -127,6 +136,8 @@ button{font-size:15px;padding:8px 16px;margin-right:8px}#msg{margin-top:12px;fon
 <label><span>Mirror</span><input type=checkbox id=mirror onchange=live()></label>
 <label><span>Flip</span><input type=checkbox id=flip onchange=live()></label>
 <div style="color:#888">Mirror + Flip = 180&deg; rotation</div>
+<label><span>Night mode</span><input type=checkbox id=night onchange=live()></label>
+<div style="color:#888">IR-cut filter out + black and white (for IR lighting)</div>
 <button onclick=saveIt()>Save</button><button onclick=reset()>Reset to baseline</button>
 <div id=msg></div>
 <script>
@@ -137,10 +148,10 @@ f.innerHTML=S.map(([k,a,b,s])=>`<label><span>${k}</span><input type=range id=${k
  oninput="o_${k}.value=this.value;live()"><output id=o_${k}></output></label>`).join("");
 const say=t=>msg.textContent=t;
 function show(p){for(const[k]of S){document.getElementById(k).value=p[k];document.getElementById("o_"+k).value=p[k]}
- wb_auto.checked=p.wb_auto;mirror.checked=p.mirror;flip.checked=p.flip;wbState()}
+ wb_auto.checked=p.wb_auto;mirror.checked=p.mirror;flip.checked=p.flip;night.checked=p.night;wbState()}
 function wbState(){for(const k of["wb_r","wb_b"])document.getElementById(k).disabled=wb_auto.checked}
 wb_auto.onchange=()=>{wbState();live()};
-function params(){const p={wb_auto:wb_auto.checked,mirror:mirror.checked,flip:flip.checked};
+function params(){const p={wb_auto:wb_auto.checked,mirror:mirror.checked,flip:flip.checked,night:night.checked};
  for(const[k,,,s]of S){const x=+document.getElementById(k).value;p[k]=s<1?x:Math.round(x)}return p}
 async function post(path,body){const r=await fetch(path,{method:"POST",body:JSON.stringify(body)});
  const j=await r.json();if(!r.ok)throw new Error(j.error);return j}
@@ -188,7 +199,7 @@ class Handler(BaseHTTPRequestHandler):
                 if self.path == "/api/live":
                     return self.reply(200, body)
                 save(json.dumps(doc, indent="\t", ensure_ascii=False), restart=False)
-                CONF.write_text(mf_cmd(body) + "\n")
+                CONF.write_text(conf_text(body))
             elif self.path == "/api/reset":
                 save(BASELINE.read_text(), restart=True)  # colour only; orientation is kept
             else:

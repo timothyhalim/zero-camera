@@ -167,7 +167,7 @@ sudo reboot
 
 ## Tuning
 
-Open `http://<board>:8080`. Sliders apply live; **Save** writes them to the tuning file (`Mirror`/`Flip` go to `/etc/aiqd.conf`), so they survive restarts. Every save keeps a backup in `/var/lib/iq-web/`.
+Open `http://<board>:8080`. Sliders apply live; **Save** writes them to the tuning file (`Mirror`/`Flip`/`Night mode` go to `/etc/aiqd.conf`), so they survive restarts. Every save keeps a backup in `/var/lib/iq-web/`.
 
 From a shell, `aiqd` takes one command per datagram on `/run/aiqd/aiqd.sock`:
 
@@ -175,6 +175,7 @@ From a shell, `aiqd` takes one command per datagram on `/run/aiqd/aiqd.sock`:
 brightness|contrast|saturation|hue <0-255>     (128 = neutral; saturation 0 = black and white)
 wb auto | wb manual <rgain 0.5-4> <bgain 0.5-4>
 mirrorflip <0|1> <0|1>
+night <0|1>                                    (1 = IR-cut filter out + black and white)
 ```
 
 `iq-snap [out.jpg]` saves a frame from the live stream.
@@ -182,7 +183,7 @@ mirrorflip <0|1> <0|1>
 ## Notes
 
 - **Sensor address is 0x37**, not the usual 0x1a, on this module.
-- **IR-cut switch** on the module is manual: position **B** = filter in (normal colour, daytime), **A** = filter out (IR passes; for night with an IR light, use saturation 0).
+- **IR-cut filter** is software-controlled: module pin 5 (IR-CUT) -> Zero 3W CSI pin 18 (`CIF_CLKOUT`) = `GPIO4_C0`, high = filter in (day), low = filter out (night). `aiqd` holds the line, sets day at startup (or what `/etc/aiqd.conf` says), and switches it with the tuning page's **Night mode** (which also turns the picture black and white).
 - **Raw capture:** do not stream `rkisp_rawwr0` (`/dev/video2`). On this ISP in normal mode it crashes the kernel driver (NULL dereference in `dmatx_is_stream_stopped`). Raw needs the VICAP path instead (not set up).
 - **Heat:** the board runs at ~84 °C with the camera on (~69 °C idle) and throttles the CPU. Capping CPU/DDR clocks only saves 1-3 °C because the heat comes from the ISP and memory; use a heatsink.
 - **Encoder copy:** the encoder copies each frame (GStreamer logs `gst_dmabuf_memory_get_fd` assertions). Harmless; costs ~20% of one core.

@@ -6,6 +6,9 @@
 //   wb auto
 //   wb manual <rgain> <bgain>        (0.5-4.0, green gains fixed at 1.0)
 //   mirrorflip <0|1> <0|1>           (sensor readout; both = 180 degree rotation)
+//   night <0|1>                      (1: IR-cut filter out + black and white; 0: day)
+// IR-cut: module pin 5 -> Zero 3W CSI pin 18 (CIF_CLKOUT) = GPIO4_C0; high = filter in.
+// The filter is set to day at startup unless /etc/aiqd.conf says otherwise.
 // At startup the commands in /etc/aiqd.conf (one per line) are loaded; they and
 // all later commands are (re)applied on every stream start.
 // Build on the board (needs camera-engine-rkaiq for headers + librkaiq):
@@ -13,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <linux/gpio.h>
 #include <linux/videodev2.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -32,6 +36,8 @@
 #define CONF_PATH "/etc/aiqd.conf"
 #define EV_STREAM_START (V4L2_EVENT_PRIVATE_START + 1)
 #define EV_STREAM_STOP (V4L2_EVENT_PRIVATE_START + 2)
+#define IR_CHIP_LABEL "gpio4"  // GPIO4_C0 = bank 4, line 16
+#define IR_LINE 16
 
 static rk_aiq_sys_ctx_t* ctx;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;  // ctx calls vs start/stop
@@ -42,13 +48,15 @@ static const char* cproc_names[4] = {"brightness", "contrast", "saturation", "hu
 static int wb_manual = -1;
 static float wb_r, wb_b;
 static int mirror = -1, flip;
+static int night = -1;
+static int ir_fd = -1;  // held GPIO line request; keeps the IR-cut level while aiqd runs
 static bool running;  // 3A started; before that, commands only record state
 
 static int set_cproc(int i, unsigned v) {
     switch (i) {
         case 0: return rk_aiq_uapi2_setBrightness(ctx, v);
         case 1: return rk_aiq_uapi2_setContrast(ctx, v);
-        case 2: return rk_aiq_uapi2_setSaturation(ctx, v);
+        case 2: return rk_aiq_uapi2_setSaturation(ctx, night == 1 ? 0 : v);  // night = grey
         default: return rk_aiq_uapi2_setHue(ctx, v);
     }
 }
@@ -62,11 +70,52 @@ static int set_wb(void) {
 
 static int set_mf(void) { return rk_aiq_uapi2_setMirrorFlip(ctx, mirror, flip, 0); }
 
+// Request the IR-cut line as an output, initially high (filter in = day).
+static void ir_init(void) {
+    for (int i = 0; i < 16 && ir_fd < 0; i++) {
+        char dev[32];
+        snprintf(dev, sizeof(dev), "/dev/gpiochip%d", i);
+        int fd = open(dev, O_RDWR);
+        if (fd < 0) continue;
+        struct gpiochip_info info = {};
+        if (!ioctl(fd, GPIO_GET_CHIPINFO_IOCTL, &info) && !strcmp(info.label, IR_CHIP_LABEL)) {
+            struct gpio_v2_line_request req = {};
+            req.offsets[0] = IR_LINE;
+            req.num_lines = 1;
+            req.config.flags = GPIO_V2_LINE_FLAG_OUTPUT;
+            req.config.num_attrs = 1;
+            req.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
+            req.config.attrs[0].attr.values = 1;
+            req.config.attrs[0].mask = 1;
+            strcpy(req.consumer, "aiqd-ircut");
+            if (!ioctl(fd, GPIO_V2_GET_LINE_IOCTL, &req)) ir_fd = req.fd;
+            else fprintf(stderr, "ERR: IR-cut line request: %s\n", strerror(errno));
+        }
+        close(fd);
+    }
+    if (ir_fd < 0) fprintf(stderr, "ERR: IR-cut GPIO (%s line %d) not available\n", IR_CHIP_LABEL, IR_LINE);
+}
+
+static int set_night(void) {
+    struct gpio_v2_line_values v = {};
+    v.bits = night ? 0 : 1;  // low = filter out
+    v.mask = 1;
+    int r = ir_fd < 0 ? -1 : ioctl(ir_fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &v);
+    if (running) {
+        // remember the day saturation before forcing grey, so day mode can restore it
+        unsigned s = 128;
+        if (cproc[2] < 0 && !rk_aiq_uapi2_getSaturation(ctx, &s)) cproc[2] = s;
+        r |= set_cproc(2, cproc[2] >= 0 ? cproc[2] : 128);
+    }
+    return r;
+}
+
 static void reapply(void) {
     for (int i = 0; i < 4; i++)
         if (cproc[i] >= 0) set_cproc(i, cproc[i]);
     if (wb_manual >= 0) set_wb();
     if (mirror >= 0) set_mf();
+    if (night >= 0) set_night();
 }
 
 // Parse one command (untrusted input from the socket or conf file), record it, and
@@ -106,6 +155,13 @@ static int handle(const char* cmd, char* out, size_t n) {
         }
         mirror = arg[0] == '1', flip = (int)a;
         if (running) r = set_mf();
+    } else if (!strcmp(word, "night")) {
+        if (fields != 2 || (strcmp(arg, "0") && strcmp(arg, "1"))) {
+            snprintf(out, n, "err usage: night <0|1>");
+            goto fail;
+        }
+        night = arg[0] == '1';
+        r = set_night();  // GPIO moves now; the grey part waits for 3A if not running
     } else {
         snprintf(out, n, "err unknown command");
         goto fail;
@@ -219,6 +275,7 @@ int main() {
             return 1;
         }
     }
+    ir_init();
     load_conf();
     pthread_t t;
     pthread_create(&t, NULL, control_thread, NULL);
