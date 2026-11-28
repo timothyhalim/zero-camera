@@ -21,6 +21,7 @@ from pathlib import Path
 
 import evdev
 import gi
+import numpy as np
 
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst  # noqa: E402
@@ -44,17 +45,24 @@ PAR = "123/130"
 OVERLAYS = ("status", "recdot", "toast", "prev", "next") + tuple(f"b{i}" for i in range(NBUTTONS))
 
 
-def ovl(name, size, v, h, xpad=16, shaded=False):
-    return (f"textoverlay name={name} font-desc=\"Sans {size}\" valignment={v} halignment={h}"
-            f" xpad={xpad} ypad=14 silent=true" + (" shaded-background=true" if shaded else ""))
+FONT = 20  # one text size for every on-screen label
 
 
-# overlays every screen has: status line, REC dot, toast, bottom buttons (left-aligned per zone)
-COMMON = " ! ".join(
-    [ovl("status", 14, "top", "left", shaded=True), ovl("recdot", 16, "top", "right"),
-     ovl("toast", 20, "center", "center", shaded=True),
-     ovl("prev", 40, "center", "left"), ovl("next", 40, "center", "right")]
-    + [ovl(f"b{i}", 22, "bottom", "left", xpad=12 + i * W // NBUTTONS) for i in range(NBUTTONS)])
+def ovl(name, v, h, xpad=16, ypad=14, shaded=False):
+    return (f"textoverlay name={name} font-desc=\"Sans {FONT}\" valignment={v} halignment={h}"
+            f" xpad={xpad} ypad={ypad} silent=true" + (" shaded-background=true" if shaded else ""))
+
+
+# overlays every screen has: status line, REC dot, toast, prev/next arrows, bottom buttons
+def common(ypad=14):
+    return " ! ".join(
+        [ovl("status", "top", "left", ypad=ypad, shaded=True), ovl("recdot", "top", "right", ypad=ypad),
+         ovl("toast", "center", "center", shaded=True),
+         ovl("prev", "center", "left"), ovl("next", "center", "right")]
+        + [ovl(f"b{i}", "bottom", "left", xpad=12 + i * W // NBUTTONS, ypad=ypad) for i in range(NBUTTONS)])
+
+
+COMMON = common()
 LIVE = (f"v4l2src device=/dev/video1 pixel-aspect-ratio={PAR}"
         " ! video/x-raw,format=NV12,width=800,height=480,framerate=30/1"
         f" ! queue leaky=downstream max-size-buffers=2 ! {COMMON} ! kmssink sync=false")
@@ -63,14 +71,14 @@ GALLERY = (f"videotestsrc pattern=black is-live=true ! video/x-raw,format=NV12,w
            + " ! ".join(f"gdkpixbufoverlay name=t{i} offset-x={x} offset-y={y} alpha=0"
                         for i, (x, y) in enumerate(GRID))
            + f" ! {COMMON} ! kmssink sync=false")
-# Photo: the JPEG is decoded once to raw NV12 in RAM (RAW_PHOTO). Each zoom/pan change sets the crop
-# and flush-seeks, so only read + crop + scale run again (~100 ms). Crop/scale sit before imagefreeze:
-# changing the crop after it fails to renegotiate. kmssink rejects I420, hence NV12.
+# Photo: the JPEG is decoded once to raw NV12 and kept in memory. Each zoom/pan change samples the
+# zoom window straight to 800x480 with numpy (view()) and pushes it through appsrc; imagefreeze
+# (allow-replace) keeps showing the newest frame. Every frame has the same size: here videoscale
+# refuses a new input size once negotiated, and videocrop + seek stops at imagefreeze.
 RAW_PHOTO = Path("/dev/shm/camui-photo.nv12")
-PHOTO = (f"filesrc location={RAW_PHOTO} ! rawvideoparse format=nv12 width={{w}} height={{h}} framerate=1/1"
-         " ! videocrop name=crop ! videoscale add-borders=true"
-         f" ! video/x-raw,format=NV12,width=800,height=480,pixel-aspect-ratio={PAR}"
-         f" ! imagefreeze ! video/x-raw,framerate=12/1 ! {COMMON} ! kmssink sync=false")
+PHOTO = (f"appsrc name=src format=time caps=video/x-raw,format=NV12,width={W},height={H},"
+         f"framerate=0/1,pixel-aspect-ratio={PAR}"
+         f" ! imagefreeze allow-replace=true ! video/x-raw,framerate=12/1 ! {COMMON} ! kmssink sync=false")
 MAX_ZOOM = 4.0
 
 
@@ -87,6 +95,19 @@ def jpeg_size(path):
             return int.from_bytes(d[i + 7:i + 9], "big"), int.from_bytes(d[i + 5:i + 7], "big")
         i += 2 + seglen
     return 1920, 1080
+
+
+def view(raw, w, h, left, right, top, bottom):
+    """NV12 window (crop_box output) of a w x h NV12 frame, sampled to W x H (nearest neighbour).
+    Row stride is w rounded up to 4, like GStreamer."""
+    stride = (w + 3) & ~3
+    frame = np.frombuffer(raw, np.uint8)
+    y = frame[:stride * h].reshape(h, stride)
+    uv = frame[stride * h:stride * h + stride * (h // 2)].reshape(h // 2, stride // 2, 2)
+    cw, ch = w - left - right, h - top - bottom
+    ys, xs = top + np.arange(H) * ch // H, left + np.arange(W) * cw // W
+    ys2, xs2 = top // 2 + np.arange(H // 2) * (ch // 2) // (H // 2), left // 2 + np.arange(W // 2) * (cw // 2) // (W // 2)
+    return y[ys[:, None], xs].tobytes() + uv[ys2[:, None], xs2].tobytes()
 
 
 def crop_box(sw, sh, zoom, cx, cy):
@@ -139,6 +160,7 @@ class UI:
         # photo zoom: factor, window centre (0..1), image size; crop applied on the main thread
         self.zoom, self.cx, self.cy, self.img = 1.0, 0.5, 0.5, (1920, 1080)
         self.crop_pending = False
+        self.raw = b""  # decoded photo (NV12)
         self.g = {"down": False, "pinch": None}  # gesture state (touch thread)
 
     @staticmethod
@@ -160,7 +182,7 @@ class UI:
         src = overlay_bin or self.pipe
         self.el = {n: src.get_by_name(n) for n in OVERLAYS}
         self.el.update({f"t{i}": self.pipe.get_by_name(f"t{i}") for i in range(6)})
-        self.el["crop"] = self.pipe.get_by_name("crop") if desc else None
+        self.el["src"] = self.pipe.get_by_name("src") if desc else None
         bus = self.pipe.get_bus()
         bus.add_signal_watch()
         bus.connect("message", self.on_msg, self.pipe)
@@ -227,15 +249,24 @@ class UI:
                               "videoconvert", "!", "video/x-raw,format=NV12", "!", "filesink", f"location={RAW_PHOTO}"]):
                 self.say("Can't open file")
                 return
-            self.set_pipeline("photo", PHOTO.format(w=self.img[0], h=self.img[1]))
+            self.raw = RAW_PHOTO.read_bytes()
+            RAW_PHOTO.unlink(missing_ok=True)
+            self.set_pipeline("photo", PHOTO)
+            self.apply_crop()  # first frame
             return
         play = Gst.ElementFactory.make("playbin")
         play.set_property("uri", f.as_uri())
         play.set_property("audio-sink", Gst.ElementFactory.make("fakesink"))
-        # ghost only the first overlay's video input: ghosting every unlinked pad would also
-        # expose each textoverlay's text input, and playbin then fails ("missing a plug-in")
-        sink = Gst.parse_bin_from_description(f"{COMMON} ! kmssink", False)
-        sink.add_pad(Gst.GhostPad.new("sink", sink.get_by_name("status").get_static_pad("video_sink")))
+        # kmssink can't scale, so the hardware decoder outputs 800x480 itself. drop-allocation keeps
+        # it writing into its own buffers (RGA fails on kmssink's). kmssink then letterboxes to 800x450
+        # and hides 15 px top/bottom (no pixel-aspect fix here: that path errors), so labels sit further in.
+        play.connect("element-setup", lambda _pb, el: el.get_factory() and el.get_factory().get_name() == "mppvideodec"
+                     and (el.set_property("width", W), el.set_property("height", H)))
+        sink = Gst.parse_bin_from_description(
+            f"identity name=first drop-allocation=true ! {common(ypad=30)} ! kmssink", False)
+        # ghost only the bin's video input: ghosting every unlinked pad would also expose each
+        # textoverlay's text input, and playbin then fails ("missing a plug-in")
+        sink.add_pad(Gst.GhostPad.new("sink", sink.get_by_name("first").get_static_pad("sink")))
         play.set_property("video-sink", sink)
         self.set_pipeline("video", element=play, overlay_bin=sink)
 
@@ -321,11 +352,10 @@ class UI:
 
     def apply_crop(self):
         self.crop_pending = False
-        crop = self.el.get("crop")
-        if crop is not None and self.mode == "photo":
-            for prop, v in zip(("left", "right", "top", "bottom"), crop_box(*self.img, self.zoom, self.cx, self.cy)):
-                crop.set_property(prop, v)
-            self.pipe.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH, 0)  # re-read the frame with the new crop
+        src = self.el.get("src")
+        if src is not None and self.mode == "photo":
+            data = view(self.raw, *self.img, *crop_box(*self.img, self.zoom, self.cx, self.cy))
+            src.emit("push-buffer", Gst.Buffer.new_wrapped(data))
         return False
 
     # ---- touch (evdev thread); pipeline changes go through GLib.idle_add ----
@@ -501,7 +531,8 @@ def main():
         if ui.pipe:
             ui.pipe.set_state(Gst.State.NULL)
         if ui.mode != "live":
-            run_quiet(["sudo", "-n", "systemctl", "start", "mediamtx"])  # don't leave the stream off
+            # --no-block: we are being stopped by systemd; waiting on another job here deadlocks
+            run_quiet(["sudo", "-n", "systemctl", "start", "--no-block", "mediamtx"])  # don't leave the stream off
 
 
 def selftest():
@@ -512,6 +543,13 @@ def selftest():
     assert l == 0 and b == 0 and r == 1920 - 480 and t == 1080 - 270
     l, r, t, b = crop_box(1920, 1080, 3.0, 0.37, 0.61)
     assert all(v % 2 == 0 and v >= 0 for v in (l, r, t, b)), (l, r, t, b)
+    # view(): 1600x960 frame whose Y value = row // 4 (so rows map predictably), full window
+    w, h = 1600, 960
+    raw = np.repeat((np.arange(h) // 4).astype(np.uint8), w).tobytes() + bytes(w * h // 2)
+    out = np.frombuffer(view(raw, w, h, 0, 0, 0, 0), np.uint8)
+    assert out.size == W * H * 3 // 2 and out[W * 10] == (10 * h // H) // 4  # output row 10 <- input row 20
+    out = np.frombuffer(view(raw, w, h, *crop_box(w, h, 2.0, 0.5, 0.5)), np.uint8)  # 2x: rows 240..720
+    assert out[0] == 240 // 4 and out[W * (H - 1)] == (240 + (H - 1) * 480 // H) // 4
     print("selftest ok")
 
 

@@ -1,2 +1,2 @@
 # install as /etc/sudoers.d/92-camui (mode 0440): the gallery stops the stream while open
-radxa ALL=(root) NOPASSWD: /usr/bin/systemctl stop mediamtx, /usr/bin/systemctl start mediamtx
+radxa ALL=(root) NOPASSWD: /usr/bin/systemctl stop mediamtx, /usr/bin/systemctl start mediamtx, /usr/bin/systemctl start --no-block mediamtx
