@@ -382,13 +382,13 @@ class UI:
                 pages = max(1, (len(self.files) + 5) // 6)
                 if zone == 0:
                     GLib.idle_add(self.go_live)
-                elif zone == 1 and now < self.off_until:
+                elif zone == 3 and now < self.off_until:
                     self.say("Shutting down... unplug when the LED is off", 60)
                     run_quiet(["sudo", "-n", "systemctl", "poweroff"])
-                elif zone == 1:
+                elif zone == 3:
                     self.off_until = now + 3.0
-                elif zone in (2, 3) and pages > 1:
-                    self.page = (self.page + (1 if zone == 3 else -1)) % pages
+                elif pages > 1:  # zone 1: previous page, zone 2: next
+                    self.page = (self.page + (1 if zone == 2 else -1)) % pages
                     GLib.idle_add(self.show_page)
                 return
             for i, (gx, gy) in enumerate(GRID):
@@ -507,8 +507,8 @@ class UI:
                       if self.files else "Gallery  (no files yet)")
             more = pages > 1
             off = button("Tap again", True) if now < self.off_until else button("Power off")
-            self.buttons([button("◀ Back"), off, button("◀ Prev") if more else None,
-                          button("Next ▶") if more else None])
+            self.buttons([button("◀ Back"), button("◀ Prev") if more else None,
+                          button("Next ▶") if more else None, off])
         else:
             zoom = f"   {self.zoom:.1f}x  (tap: reset)" if self.mode == "photo" and self.zoom > 1.0 else ""
             self.show("status", f"{self.cur + 1} / {len(self.files)}{zoom}")
