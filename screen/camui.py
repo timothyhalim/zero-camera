@@ -275,8 +275,11 @@ class UI:
         self.last_touch = now
         zone = min(x * NBUTTONS // W, NBUTTONS - 1)
         if self.mode in ("photo", "video"):
-            # left quarter: previous file, right quarter: next (wraps), middle: back to the grid
-            if x < W // 4 or x >= W - W // 4:
+            # bottom-left "Back" (same spot as in the grid) or the middle: back to the grid;
+            # left quarter: previous file, right quarter: next (wraps)
+            if y >= BAR_Y and zone == 0:
+                GLib.idle_add(self.open_gallery)
+            elif x < W // 4 or x >= W - W // 4:
                 step = -1 if x < W // 4 else 1
                 GLib.idle_add(self.open_file, self.files[(self.cur + step) % len(self.files)])
             else:
@@ -365,12 +368,12 @@ class UI:
             self.buttons([button("◀ Back"), None, button("◀ Prev") if more else None,
                           button("Next ▶") if more else None])
         else:
-            self.show("status", f"{self.cur + 1} / {len(self.files)}    tap middle: back")
+            self.show("status", f"{self.cur + 1} / {len(self.files)}")
+            self.buttons([button("◀ Back")])
             arrow = "<span background='#000000' bgalpha='55%' foreground='white'> {} </span>"
             many = len(self.files) > 1
             self.show("prev", arrow.format("◀") if many else None)
             self.show("next", arrow.format("▶") if many else None)
-            self.buttons([])
         return True  # keep the GLib timeout running
 
 
@@ -378,8 +381,10 @@ def main():
     Gst.init(None)
     loop = GLib.MainLoop()
     ui = UI(loop)
-    signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(loop.quit))
-    signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(loop.quit))
+    # GLib-level handlers: a Python signal.signal handler would never run while the
+    # main loop sits in C, so systemd would wait 90 s and SIGKILL (losing an open recording)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda *_: loop.quit() or False)
     threading.Thread(target=ui.touch_loop, daemon=True).start()
     GLib.timeout_add(250, ui.refresh)
     ui.go_live()
