@@ -63,9 +63,39 @@ GALLERY = (f"videotestsrc pattern=black is-live=true ! video/x-raw,format=NV12,w
            + " ! ".join(f"gdkpixbufoverlay name=t{i} offset-x={x} offset-y={y} alpha=0"
                         for i, (x, y) in enumerate(GRID))
            + f" ! {COMMON} ! kmssink sync=false")
-PHOTO = ("filesrc location=\"{path}\" ! jpegdec ! videoconvert ! videoscale add-borders=true"
-         f" ! video/x-raw,format=NV12,width=800,height=480,pixel-aspect-ratio={PAR}"  # kmssink rejects I420
-         f" ! imagefreeze ! video/x-raw,framerate=5/1 ! {COMMON} ! kmssink sync=false")
+# Photo: the JPEG is decoded once to raw NV12 in RAM (RAW_PHOTO). Each zoom/pan change sets the crop
+# and flush-seeks, so only read + crop + scale run again (~100 ms). Crop/scale sit before imagefreeze:
+# changing the crop after it fails to renegotiate. kmssink rejects I420, hence NV12.
+RAW_PHOTO = Path("/dev/shm/camui-photo.nv12")
+PHOTO = (f"filesrc location={RAW_PHOTO} ! rawvideoparse format=nv12 width={{w}} height={{h}} framerate=1/1"
+         " ! videocrop name=crop ! videoscale add-borders=true"
+         f" ! video/x-raw,format=NV12,width=800,height=480,pixel-aspect-ratio={PAR}"
+         f" ! imagefreeze ! video/x-raw,framerate=12/1 ! {COMMON} ! kmssink sync=false")
+MAX_ZOOM = 4.0
+
+
+def jpeg_size(path):
+    """(width, height) from a JPEG's SOF marker."""
+    d = Path(path).read_bytes()
+    i = 2
+    while i + 9 < len(d):
+        if d[i] != 0xFF:
+            i += 1
+            continue
+        marker, seglen = d[i + 1], int.from_bytes(d[i + 2:i + 4], "big")
+        if marker in (0xC0, 0xC1, 0xC2):
+            return int.from_bytes(d[i + 7:i + 9], "big"), int.from_bytes(d[i + 5:i + 7], "big")
+        i += 2 + seglen
+    return 1920, 1080
+
+
+def crop_box(sw, sh, zoom, cx, cy):
+    """videocrop (left, right, top, bottom) for a zoom window centred at (cx, cy) in 0..1.
+    Window is sw/zoom x sh/zoom, kept inside the image; all values even (NV12 chroma)."""
+    cw, ch = int(sw / zoom) & ~1, int(sh / zoom) & ~1
+    left = min(max(int(cx * sw - cw / 2), 0), sw - cw) & ~1
+    top = min(max(int(cy * sh - ch / 2), 0), sh - ch) & ~1
+    return left, sw - cw - left, top, sh - ch - top
 
 
 def button(label, active=False):
@@ -106,6 +136,10 @@ class UI:
         self.rec_start, self.rec_path = 0.0, None
         self.files, self.page, self.last_touch = [], 0, time.monotonic()
         self.cur = 0  # index in self.files of the photo/video being shown
+        # photo zoom: factor, window centre (0..1), image size; crop applied on the main thread
+        self.zoom, self.cx, self.cy, self.img = 1.0, 0.5, 0.5, (1920, 1080)
+        self.crop_pending = False
+        self.g = {"down": False, "pinch": None}  # gesture state (touch thread)
 
     @staticmethod
     def read_conf():
@@ -126,6 +160,7 @@ class UI:
         src = overlay_bin or self.pipe
         self.el = {n: src.get_by_name(n) for n in OVERLAYS}
         self.el.update({f"t{i}": self.pipe.get_by_name(f"t{i}") for i in range(6)})
+        self.el["crop"] = self.pipe.get_by_name("crop") if desc else None
         bus = self.pipe.get_bus()
         bus.add_signal_watch()
         bus.connect("message", self.on_msg, self.pipe)
@@ -187,7 +222,12 @@ class UI:
     def open_file(self, f):
         self.cur = self.files.index(f)
         if f.suffix == ".jpg":
-            self.set_pipeline("photo", PHOTO.format(path=f))
+            self.zoom, self.cx, self.cy, self.img = 1.0, 0.5, 0.5, jpeg_size(f)
+            if not run_quiet(["gst-launch-1.0", "-q", "filesrc", f"location={f}", "!", "jpegdec", "!",
+                              "videoconvert", "!", "video/x-raw,format=NV12", "!", "filesink", f"location={RAW_PHOTO}"]):
+                self.say("Can't open file")
+                return
+            self.set_pipeline("photo", PHOTO.format(w=self.img[0], h=self.img[1]))
             return
         play = Gst.ElementFactory.make("playbin")
         play.set_property("uri", f.as_uri())
@@ -269,11 +309,33 @@ class UI:
             p.kill()  # file may be unplayable, but don't hang the UI
         self.say(f"Saved {self.rec_path.name}")
 
+    # ---- photo zoom ----
+    def set_view(self, zoom, cx, cy):
+        """Update zoom/centre (any thread); the crop is applied once on the main thread."""
+        self.zoom = min(max(zoom, 1.0), MAX_ZOOM)
+        half_w, half_h = 0.5 / self.zoom, 0.5 / self.zoom  # keep the window inside the image
+        self.cx, self.cy = min(max(cx, half_w), 1 - half_w), min(max(cy, half_h), 1 - half_h)
+        if not self.crop_pending:  # at most one update per 80 ms; each takes ~100 ms
+            self.crop_pending = True
+            GLib.timeout_add(80, self.apply_crop)
+
+    def apply_crop(self):
+        self.crop_pending = False
+        crop = self.el.get("crop")
+        if crop is not None and self.mode == "photo":
+            for prop, v in zip(("left", "right", "top", "bottom"), crop_box(*self.img, self.zoom, self.cx, self.cy)):
+                crop.set_property(prop, v)
+            self.pipe.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH, 0)  # re-read the frame with the new crop
+        return False
+
     # ---- touch (evdev thread); pipeline changes go through GLib.idle_add ----
     def tap(self, x, y):
         now = time.monotonic()
         self.last_touch = now
         zone = min(x * NBUTTONS // W, NBUTTONS - 1)
+        if self.mode == "photo" and self.zoom > 1.0:
+            self.set_view(1.0, 0.5, 0.5)  # while zoomed, a tap resets the zoom instead of navigating
+            return
         if self.mode in ("photo", "video"):
             # bottom-left "Back" (same spot as in the grid) or the middle: back to the grid;
             # left quarter: previous file, right quarter: next (wraps)
@@ -313,15 +375,58 @@ class UI:
         # the panel shows up twice under the same name; only one reports X/Y
         dev = next(d for d in map(evdev.InputDevice, evdev.list_devices())
                    if TOUCH_NAME in d.name and evdev.ecodes.ABS_X in dict(d.capabilities().get(evdev.ecodes.EV_ABS, [])))
-        ax, ay = dev.absinfo(evdev.ecodes.ABS_X), dev.absinfo(evdev.ecodes.ABS_Y)
-        x = y = 0
+        e = evdev.ecodes
+        ax, ay = dev.absinfo(e.ABS_MT_POSITION_X), dev.absinfo(e.ABS_MT_POSITION_Y)
+        fingers, slot = {}, 0  # multitouch slot -> [x, y] in screen pixels
         for ev in dev.read_loop():
-            if ev.type == evdev.ecodes.EV_ABS and ev.code == evdev.ecodes.ABS_X:
-                x = (ev.value - ax.min) * W // (ax.max - ax.min)
-            elif ev.type == evdev.ecodes.EV_ABS and ev.code == evdev.ecodes.ABS_Y:
-                y = (ev.value - ay.min) * H // (ay.max - ay.min)
-            elif ev.type == evdev.ecodes.EV_KEY and ev.code == evdev.ecodes.BTN_TOUCH and ev.value == 0:
-                self.tap(x, y)  # act on release
+            if ev.type == e.EV_ABS:
+                if ev.code == e.ABS_MT_SLOT:
+                    slot = ev.value
+                elif ev.code == e.ABS_MT_TRACKING_ID:
+                    if ev.value < 0:
+                        fingers.pop(slot, None)
+                    else:
+                        fingers[slot] = [None, None]
+                elif ev.code == e.ABS_MT_POSITION_X:
+                    fingers.setdefault(slot, [None, None])[0] = (ev.value - ax.min) * W / (ax.max - ax.min)
+                elif ev.code == e.ABS_MT_POSITION_Y:
+                    fingers.setdefault(slot, [None, None])[1] = (ev.value - ay.min) * H / (ay.max - ay.min)
+            elif ev.type == e.EV_SYN and ev.code == e.SYN_REPORT:
+                self.gesture([p for p in fingers.values() if None not in p])
+
+    def gesture(self, pts):
+        """Called once per touch report with the current finger positions."""
+        now = time.monotonic()
+        g = self.g
+        if pts and not g["down"]:  # first finger down
+            g.update(down=True, t0=now, start=pts[0][:], last=pts[0][:], moved=False, pinch=None)
+        if not pts:
+            if g["down"] and not g["moved"] and now - g["t0"] < 0.6:
+                self.tap(int(g["start"][0]), int(g["start"][1]))  # short touch without movement = tap
+            g.update(down=False, pinch=None)
+            return
+        if len(pts) >= 2:
+            g["moved"] = True  # a pinch is never a tap
+            if self.mode != "photo":
+                return
+            (x1, y1), (x2, y2) = pts[0], pts[1]
+            dist = max(((x1 - x2) ** 2 + (y1 - y2) ** 2) ** 0.5, 1.0)
+            if g["pinch"] is None:
+                g["pinch"] = (dist, self.zoom)
+            else:
+                self.set_view(g["pinch"][1] * dist / g["pinch"][0], self.cx, self.cy)
+            return
+        p = pts[0]
+        if g["pinch"] is not None:  # second finger lifted: restart panning from here, no jump
+            g.update(pinch=None, last=p[:])
+            return
+        if abs(p[0] - g["start"][0]) + abs(p[1] - g["start"][1]) > 15:
+            g["moved"] = True
+        if self.mode == "photo" and self.zoom > 1.0 and g["moved"]:
+            # drag right shows more of the left side: move the window against the finger
+            dx, dy = p[0] - g["last"][0], p[1] - g["last"][1]
+            self.set_view(self.zoom, self.cx - dx / W / self.zoom, self.cy - dy / H / self.zoom)
+        g["last"] = p[:]
 
     # ---- display: refresh overlay texts 4x per second (not per frame) ----
     def show(self, name, markup):
@@ -368,7 +473,8 @@ class UI:
             self.buttons([button("◀ Back"), None, button("◀ Prev") if more else None,
                           button("Next ▶") if more else None])
         else:
-            self.show("status", f"{self.cur + 1} / {len(self.files)}")
+            zoom = f"   {self.zoom:.1f}x  (tap: reset)" if self.mode == "photo" and self.zoom > 1.0 else ""
+            self.show("status", f"{self.cur + 1} / {len(self.files)}{zoom}")
             self.buttons([button("◀ Back")])
             arrow = "<span background='#000000' bgalpha='55%' foreground='white'> {} </span>"
             many = len(self.files) > 1
@@ -398,5 +504,17 @@ def main():
             run_quiet(["sudo", "-n", "systemctl", "start", "mediamtx"])  # don't leave the stream off
 
 
+def selftest():
+    assert crop_box(1920, 1080, 1.0, 0.5, 0.5) == (0, 0, 0, 0)
+    l, r, t, b = crop_box(1920, 1080, 2.0, 0.5, 0.5)
+    assert (l, r, t, b) == (480, 480, 270, 270) and 1920 - l - r == 960
+    l, r, t, b = crop_box(1920, 1080, 4.0, 0.0, 1.0)  # centre outside: window clamped to the corner
+    assert l == 0 and b == 0 and r == 1920 - 480 and t == 1080 - 270
+    l, r, t, b = crop_box(1920, 1080, 3.0, 0.37, 0.61)
+    assert all(v % 2 == 0 and v >= 0 for v in (l, r, t, b)), (l, r, t, b)
+    print("selftest ok")
+
+
 if __name__ == "__main__":
-    main()
+    import sys
+    selftest() if sys.argv[1:] == ["--selftest"] else main()

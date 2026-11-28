@@ -169,7 +169,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now camui
 
 Tap the screen to show the bar (hides after 5 s): **Night** toggles day/night live, **Snapshot** saves a JPEG and **Record** a 1080p MP4 (copied from the stream, no re-encode) to `~/captures/`. A red `REC mm:ss` shows while recording.
 
-**Files** opens a thumbnail gallery (3x2 per page, newest first). Tap a photo to view it full screen, a video to play it; tap again to go back. Opening the gallery stops the camera stream to save power (refused while recording); **◀ Back**, or 2 minutes without a touch, starts it again. The sudo rule lets the UI stop/start `mediamtx` only. For another screen size, change `W, H`, the `/dev/video1` caps and the `pixel-aspect-ratio` in `camui.py` (see the note there).
+**Files** opens a thumbnail gallery (3x2 per page, newest first). Tap a photo to view it full screen, a video to play it. In the viewer, tap the left/right edge for the previous/next file and **◀ Back** (or the middle) for the grid. On photos, **pinch to zoom** (up to 4x) and **drag to pan**; a tap while zoomed resets to 1x. Opening the gallery stops the camera stream to save power (refused while recording); **◀ Back**, or 2 minutes without a touch, starts it again. The sudo rule lets the UI stop/start `mediamtx` only. For another screen size, change `W, H`, the `/dev/video1` caps and the `pixel-aspect-ratio` in `camui.py` (see the note there).
 
 ### 10. Clean HDMI screen (optional, ~1 min + reboot)
 
