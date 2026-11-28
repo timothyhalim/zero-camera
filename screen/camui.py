@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Touch UI on the HDMI screen: live camera picture with a control bar.
+"""Touch UI on the HDMI screen: live camera with a control bar, plus a gallery.
 
-Camera: ISP selfpath (/dev/video1, 800x480 NV12) -> textoverlay elements (UI) -> kmssink.
-textoverlay blends text straight onto NV12, so there is no per-frame colour conversion.
-(The selfpath's own RGB output crashes the ISP driver, and RGA rejects the camera buffers.)
-Touch: USB multitouch panel via evdev. Tap to show the bar; it hides after 5 s.
-Buttons: Night (live, via aiqd), Snapshot (JPEG from the stream), Record (1080p MP4
-from the stream, no re-encode; the live stream keeps running). Files go to ~/captures.
+Live:    ISP selfpath (/dev/video1, 800x480 NV12) -> textoverlay elements -> kmssink.
+         textoverlay blends text straight onto NV12, so there is no per-frame colour
+         conversion. (Selfpath RGB output crashes the ISP driver; RGA rejects the buffers.)
+         Bar: Night (live, via aiqd), Snapshot, Record (1080p MP4 copied from the stream), Files.
+Gallery: 3x2 thumbnail grid (gdkpixbufoverlay). Opening it stops the camera stream to
+         save power; leaving it (or 2 min without a touch) starts the stream again.
+         Photos show full screen; videos play via playbin (the only path that negotiates
+         with kmssink here). Tap to go back.
+Files go to ~/captures, thumbnails (with their label drawn in) to ~/captures/.thumbs.
 """
 import shutil
 import signal
@@ -23,57 +26,177 @@ gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst  # noqa: E402
 
 W, H = 800, 480
-BAR_Y = H - 90  # taps below this line hit the buttons
+BAR_Y = H - 90  # taps below this line hit the bottom buttons
+NBUTTONS = 4  # bottom bar: 4 equal zones, 200 px each
 BAR_TIMEOUT = 5.0
+GALLERY_TIMEOUT = 120.0  # back to live camera after this long without a touch
 CAPTURES = Path.home() / "captures"
+THUMBS = CAPTURES / ".thumbs"
 MIN_FREE = 200 * 1024 * 1024  # refuse snapshot/record below this
 TOUCH_NAME = "USB2IIC_CTP_CONTROL"
 CONF = Path("/etc/aiqd.conf")
-# buttons: name -> (x0, x1) tap zone; drawn left / centre / right aligned to match
-ZONES = {"night": (0, W // 3), "snap": (W // 3, 2 * W // 3), "rec": (2 * W // 3, W)}
-OVL = "textoverlay font-desc=\"Sans {size}\" valignment={v} halignment={h} xpad=16 ypad=14 silent=true"
-PIPELINE = " ! ".join([
-    # The screen's EDID claims 410x260 mm (non-square pixels), so kmssink would shrink the picture
-    # to 800x450 and crop the overlay text. Matching pixel aspect (410*480 : 260*800) fills 800x480.
-    "v4l2src device=/dev/video1 pixel-aspect-ratio=123/130",
-    "video/x-raw,format=NV12,width=800,height=480,framerate=30/1",
-    "queue leaky=downstream max-size-buffers=2",
-    OVL.format(size=14, v="top", h="left") + " name=status shaded-background=true",
-    OVL.format(size=16, v="top", h="right") + " name=recdot",
-    OVL.format(size=20, v="center", h="center") + " name=toast shaded-background=true",
-    OVL.format(size=24, v="bottom", h="left") + " name=b_night",
-    OVL.format(size=24, v="bottom", h="center") + " name=b_snap",
-    OVL.format(size=24, v="bottom", h="right") + " name=b_rec",
-    "kmssink sync=false",
-])
+LED = Path("/sys/class/leds/board-led/trigger")
+TW, TH = 240, 135  # thumbnail size
+GRID = [(20 + c * 260, 50 + r * 165) for r in range(2) for c in range(3)]  # thumbnail positions
+# The screen's EDID claims 410x260 mm (non-square pixels), so kmssink would shrink the picture
+# to 800x450 and crop the overlay text. Matching pixel aspect (410*480 : 260*800) fills 800x480.
+PAR = "123/130"
+OVERLAYS = ("status", "recdot", "toast") + tuple(f"b{i}" for i in range(NBUTTONS))
 
 
-def button(label, active):
+def ovl(name, size, v, h, xpad=16, shaded=False):
+    return (f"textoverlay name={name} font-desc=\"Sans {size}\" valignment={v} halignment={h}"
+            f" xpad={xpad} ypad=14 silent=true" + (" shaded-background=true" if shaded else ""))
+
+
+# overlays every screen has: status line, REC dot, toast, bottom buttons (left-aligned per zone)
+COMMON = " ! ".join(
+    [ovl("status", 14, "top", "left", shaded=True), ovl("recdot", 16, "top", "right"),
+     ovl("toast", 20, "center", "center", shaded=True)]
+    + [ovl(f"b{i}", 22, "bottom", "left", xpad=12 + i * W // NBUTTONS) for i in range(NBUTTONS)])
+LIVE = (f"v4l2src device=/dev/video1 pixel-aspect-ratio={PAR}"
+        " ! video/x-raw,format=NV12,width=800,height=480,framerate=30/1"
+        f" ! queue leaky=downstream max-size-buffers=2 ! {COMMON} ! kmssink sync=false")
+GALLERY = (f"videotestsrc pattern=black is-live=true ! video/x-raw,format=NV12,width=800,height=480,"
+           f"framerate=10/1,pixel-aspect-ratio={PAR} ! "
+           + " ! ".join(f"gdkpixbufoverlay name=t{i} offset-x={x} offset-y={y} alpha=0"
+                        for i, (x, y) in enumerate(GRID))
+           + f" ! {COMMON} ! kmssink sync=false")
+PHOTO = ("filesrc location=\"{path}\" ! jpegdec ! videoconvert ! videoscale add-borders=true"
+         f" ! video/x-raw,format=NV12,width=800,height=480,pixel-aspect-ratio={PAR}"  # kmssink rejects I420
+         f" ! imagefreeze ! video/x-raw,framerate=5/1 ! {COMMON} ! kmssink sync=false")
+
+
+def button(label, active=False):
     bg = "#c01818" if active else "#000000"
-    return f"<span background='{bg}' bgalpha='75%' foreground='white'>  {label}  </span>"
+    return f"<span background='{bg}' bgalpha='75%' foreground='white'> {label} </span>"
+
+
+def run_quiet(args):
+    return subprocess.run(args, capture_output=True).returncode == 0
+
+
+def make_thumb(src, name, text):
+    """Thumbnail ~/captures/.thumbs/<name>.jpg with `text` drawn in. src: a JPEG, or None (blank tile)."""
+    THUMBS.mkdir(parents=True, exist_ok=True)
+    out = THUMBS / (name + ".jpg")
+    head = (["filesrc", f"location={src}", "!", "jpegdec", "!", "videoconvert", "!", "videoscale"]
+            if src else ["videotestsrc", "num-buffers=1", "pattern=black"])
+    run_quiet(["gst-launch-1.0", "-q", *head, "!", f"video/x-raw,format=I420,width={TW},height={TH}",
+               "!", "textoverlay", f"text={text}", "valignment=bottom", "halignment=left",
+               "font-desc=Sans 12", "shaded-background=true",
+               "!", "jpegenc", "!", "filesink", f"location={out}"])
+    return out
+
+
+def thumb_text(path):
+    kind = "Video" if path.suffix == ".mp4" else "Photo"
+    return f"{kind}  {time.strftime('%d %b %H:%M:%S', time.localtime(path.stat().st_mtime))}"
 
 
 class UI:
-    def __init__(self, pipe):
-        self.el = {n: pipe.get_by_name(n) for n in ("status", "recdot", "toast", "b_night", "b_snap", "b_rec")}
+    def __init__(self, loop):
+        self.loop = loop
+        self.pipe, self.el, self.mode = None, {}, None
         self.bar_until = 0.0
         self.toast, self.toast_until = "", 0.0
-        self.night = self.saved_night()
+        self.night = any(line.split() == ["night", "1"] for line in self.read_conf())
         self.rec = None  # recording subprocess
-        self.rec_start = 0.0
-        self.rec_path = None
+        self.rec_start, self.rec_path = 0.0, None
+        self.files, self.page, self.last_touch = [], 0, time.monotonic()
 
     @staticmethod
-    def saved_night():
+    def read_conf():
         try:
-            return any(line.split() == ["night", "1"] for line in CONF.read_text().splitlines())
+            return CONF.read_text().splitlines()
         except OSError:
-            return False
+            return []
 
     def say(self, text, secs=3.0):
         self.toast, self.toast_until = text, time.monotonic() + secs
 
-    # ---- actions ----
+    # ---- pipelines (main loop thread only) ----
+    def set_pipeline(self, mode, desc=None, element=None, overlay_bin=None):
+        if self.pipe:
+            self.pipe.set_state(Gst.State.NULL)
+        self.mode = mode
+        self.pipe = element or Gst.parse_launch(desc)
+        src = overlay_bin or self.pipe
+        self.el = {n: src.get_by_name(n) for n in OVERLAYS}
+        self.el.update({f"t{i}": self.pipe.get_by_name(f"t{i}") for i in range(6)})
+        bus = self.pipe.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message", self.on_msg, self.pipe)
+        self.pipe.set_state(Gst.State.PLAYING)
+        self.refresh()
+
+    def on_msg(self, _bus, msg, pipe):
+        if pipe is not self.pipe:
+            return  # late message from a pipeline we already replaced
+        if msg.type == Gst.MessageType.ERROR:
+            print(f"{self.mode} pipeline:", msg.parse_error()[0].message)
+            if self.mode == "live":
+                self.loop.quit()  # systemd restarts us
+            else:
+                self.say("Can't open file")
+                self.open_gallery()
+        elif msg.type == Gst.MessageType.EOS and self.mode == "video":
+            self.open_gallery()  # video finished
+
+    def go_live(self):
+        if not run_quiet(["sudo", "-n", "systemctl", "start", "mediamtx"]):
+            self.say("Stream start failed")
+        self.set_pipeline("live", LIVE)
+
+    def open_gallery(self):
+        if self.mode == "live":
+            if self.rec:
+                self.say("Stop recording first")
+                return
+            run_quiet(["sudo", "-n", "systemctl", "stop", "mediamtx"])  # save power while browsing
+            # the stream is off on purpose: keep the status LED steady instead of "stream failed" blinking
+            try:
+                LED.write_text("none")
+            except OSError:
+                pass
+        CAPTURES.mkdir(exist_ok=True)
+        self.files = sorted((p for p in CAPTURES.iterdir() if p.suffix in (".jpg", ".mp4")),
+                            key=lambda p: p.stat().st_mtime, reverse=True)
+        self.page = min(self.page, max(0, (len(self.files) - 1) // 6))
+        self.set_pipeline("gallery", GALLERY)
+        self.show_page()
+
+    def show_page(self):
+        page = self.files[self.page * 6:self.page * 6 + 6]
+        for i in range(6):
+            el = self.el[f"t{i}"]
+            if i < len(page):
+                f = page[i]
+                thumb = THUMBS / (f.name + ".jpg")
+                if not thumb.exists():  # e.g. files from before thumbnails existed
+                    thumb = make_thumb(f if f.suffix == ".jpg" else None, f.name, thumb_text(f))
+                el.set_property("location", str(thumb))
+                el.set_property("overlay-width", TW)
+                el.set_property("overlay-height", TH)
+                el.set_property("alpha", 1.0)
+            else:
+                el.set_property("alpha", 0.0)
+
+    def open_file(self, f):
+        if f.suffix == ".jpg":
+            self.set_pipeline("photo", PHOTO.format(path=f))
+            return
+        play = Gst.ElementFactory.make("playbin")
+        play.set_property("uri", f.as_uri())
+        play.set_property("audio-sink", Gst.ElementFactory.make("fakesink"))
+        # ghost only the first overlay's video input: ghosting every unlinked pad would also
+        # expose each textoverlay's text input, and playbin then fails ("missing a plug-in")
+        sink = Gst.parse_bin_from_description(f"{COMMON} ! kmssink", False)
+        sink.add_pad(Gst.GhostPad.new("sink", sink.get_by_name("status").get_static_pad("video_sink")))
+        play.set_property("video-sink", sink)
+        self.set_pipeline("video", element=play, overlay_bin=sink)
+
+    # ---- camera actions (run in worker threads; may block) ----
     def aiqd(self, cmd):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         s.bind("")
@@ -106,12 +229,10 @@ class UI:
             return
         path = CAPTURES / time.strftime("snap-%Y%m%d-%H%M%S.jpg")
         self.say("Saving snapshot...")
-
-        def run():
-            ok = subprocess.run(["/usr/local/bin/iq-snap", str(path)], capture_output=True).returncode == 0
-            self.say(f"Saved {path.name}" if ok else "Snapshot failed")
-
-        threading.Thread(target=run, daemon=True).start()
+        ok = run_quiet(["/usr/local/bin/iq-snap", str(path)])
+        self.say(f"Saved {path.name}" if ok else "Snapshot failed")
+        if ok:
+            make_thumb(path, path.name, thumb_text(path))
 
     def toggle_rec(self):
         if self.rec:
@@ -127,6 +248,12 @@ class UI:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.rec_start = time.monotonic()
         self.say("Recording")
+        # video thumbnail: a frame from the stream at the start of the recording
+        THUMBS.mkdir(parents=True, exist_ok=True)
+        tmp = THUMBS / (self.rec_path.name + ".src.jpg")
+        got = run_quiet(["/usr/local/bin/iq-snap", str(tmp)])
+        make_thumb(tmp if got else None, self.rec_path.name, f"Video  {time.strftime('%d %b %H:%M:%S')}")
+        tmp.unlink(missing_ok=True)
 
     def stop_rec(self):
         p, self.rec = self.rec, None
@@ -139,21 +266,37 @@ class UI:
             p.kill()  # file may be unplayable, but don't hang the UI
         self.say(f"Saved {self.rec_path.name}")
 
-    # ---- touch ----
+    # ---- touch (evdev thread); pipeline changes go through GLib.idle_add ----
     def tap(self, x, y):
         now = time.monotonic()
-        if now > self.bar_until:  # bar hidden: first tap only shows it
+        self.last_touch = now
+        zone = min(x * NBUTTONS // W, NBUTTONS - 1)
+        if self.mode in ("photo", "video"):
+            GLib.idle_add(self.open_gallery)
+        elif self.mode == "gallery":
+            if y >= BAR_Y:
+                pages = max(1, (len(self.files) + 5) // 6)
+                if zone == 0:
+                    GLib.idle_add(self.go_live)
+                elif zone in (2, 3) and pages > 1:
+                    self.page = (self.page + (1 if zone == 3 else -1)) % pages
+                    GLib.idle_add(self.show_page)
+                return
+            for i, (gx, gy) in enumerate(GRID):
+                n = self.page * 6 + i
+                if gx <= x < gx + TW and gy <= y < gy + TH and n < len(self.files):
+                    GLib.idle_add(self.open_file, self.files[n])
+        elif now > self.bar_until:  # live, bar hidden: first tap only shows it
             self.bar_until = now + BAR_TIMEOUT
-            return
-        self.bar_until = now + BAR_TIMEOUT
-        if y < BAR_Y:
+        elif y < BAR_Y:
             self.bar_until = 0  # tap on the picture hides the bar
-            return
-        for name, (x0, x1) in ZONES.items():
-            if x0 <= x < x1:
-                # actions can block (stop_rec waits for the MP4); keep the touch thread free
-                threading.Thread(target={"night": self.toggle_night, "snap": self.snapshot,
-                                         "rec": self.toggle_rec}[name], daemon=True).start()
+        else:
+            self.bar_until = now + BAR_TIMEOUT
+            if zone == 3:
+                GLib.idle_add(self.open_gallery)
+            else:  # may block (iq-snap, stop_rec): keep the touch thread free
+                threading.Thread(target=[self.toggle_night, self.snapshot, self.toggle_rec][zone],
+                                 daemon=True).start()
 
     def touch_loop(self):
         # the panel shows up twice under the same name; only one reports X/Y
@@ -171,7 +314,9 @@ class UI:
 
     # ---- display: refresh overlay texts 4x per second (not per frame) ----
     def show(self, name, markup):
-        e = self.el[name]
+        e = self.el.get(name)
+        if e is None:
+            return
         if markup:
             if e.get_property("text") != markup:
                 e.set_property("text", markup)
@@ -179,53 +324,61 @@ class UI:
         else:
             e.set_property("silent", True)
 
+    def buttons(self, labels):
+        for i in range(NBUTTONS):
+            self.show(f"b{i}", labels[i] if i < len(labels) else None)
+
     def refresh(self):
         now = time.monotonic()
-        bar = now < self.bar_until
+        if self.mode != "live" and now - self.last_touch > GALLERY_TIMEOUT:
+            self.go_live()  # never leave the camera off by accident
+            return True
         if self.rec:
             s = int(now - self.rec_start)
             self.show("recdot", f"<span foreground='#ff3030'>●</span> REC {s // 60:02d}:{s % 60:02d}")
         else:
             self.show("recdot", None)
         self.show("toast", self.toast if now < self.toast_until else None)
-        if bar:
+        if self.mode == "live":
+            bar = now < self.bar_until
             try:
                 temp = int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) // 1000
             except OSError:
                 temp = 0
-            self.show("status", time.strftime("%H:%M:%S") + f"   CPU {temp}°C")
+            self.show("status", time.strftime("%H:%M:%S") + f"   CPU {temp}°C" if bar else None)
+            self.buttons([button("Day" if self.night else "Night", self.night), button("Snapshot"),
+                          button("Stop" if self.rec else "Record", bool(self.rec)), button("Files")]
+                         if bar else [])
+        elif self.mode == "gallery":
+            pages = max(1, (len(self.files) + 5) // 6)
+            self.show("status", f"Gallery  {self.page + 1}/{pages}  ({len(self.files)} files)"
+                      if self.files else "Gallery  (no files yet)")
+            more = pages > 1
+            self.buttons([button("◀ Back"), None, button("◀ Prev") if more else None,
+                          button("Next ▶") if more else None])
         else:
-            self.show("status", None)
-        self.show("b_night", button("Day" if self.night else "Night", self.night) if bar else None)
-        self.show("b_snap", button("Snapshot", False) if bar else None)
-        self.show("b_rec", button("Stop" if self.rec else "Record", bool(self.rec)) if bar else None)
+            self.show("status", "Tap to go back")
+            self.buttons([])
         return True  # keep the GLib timeout running
 
 
 def main():
     Gst.init(None)
-    pipe = Gst.parse_launch(PIPELINE)
-    ui = UI(pipe)
     loop = GLib.MainLoop()
-
-    def on_msg(_bus, msg):
-        if msg.type in (Gst.MessageType.ERROR, Gst.MessageType.EOS):
-            print("pipeline:", msg.parse_error()[0].message if msg.type == Gst.MessageType.ERROR else "EOS")
-            loop.quit()  # systemd restarts us
-
-    bus = pipe.get_bus()
-    bus.add_signal_watch()
-    bus.connect("message", on_msg)
+    ui = UI(loop)
     signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(loop.quit))
     signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(loop.quit))
     threading.Thread(target=ui.touch_loop, daemon=True).start()
     GLib.timeout_add(250, ui.refresh)
-    pipe.set_state(Gst.State.PLAYING)
+    ui.go_live()
     try:
         loop.run()
     finally:
         ui.stop_rec()  # finalize an open recording so the MP4 stays playable
-        pipe.set_state(Gst.State.NULL)
+        if ui.pipe:
+            ui.pipe.set_state(Gst.State.NULL)
+        if ui.mode != "live":
+            run_quiet(["sudo", "-n", "systemctl", "start", "mediamtx"])  # don't leave the stream off
 
 
 if __name__ == "__main__":
