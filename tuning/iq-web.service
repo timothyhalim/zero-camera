@@ -1,0 +1,13 @@
+[Unit]
+Description=IMX415 IQ tuning web page (port 8080)
+After=network-online.target mediamtx.service
+
+[Service]
+User=radxa
+Group=video
+ExecStart=/usr/bin/python3 /usr/local/bin/iq-web.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,2 @@
+# install as /etc/sudoers.d/91-iq-web (mode 0440): lets iq-apply restart only these two services
+radxa ALL=(root) NOPASSWD: /usr/bin/systemctl restart aiqd, /usr/bin/systemctl restart mediamtx

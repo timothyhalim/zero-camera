@@ -1,0 +1,3 @@
+[submodule "overlay"]
+	path = overlay
+	url = https://github.com/timothyhalim/radxa-zero-3w-imx-415.git

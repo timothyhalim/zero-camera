@@ -1,0 +1,22 @@
+# mediamtx config for the IMX415 CCTV stream. Unlisted settings use mediamtx defaults.
+# View: WebRTC http://<ip>:8889/cam  |  RTSP rtsp://<ip>:8554/cam  |  HLS http://<ip>:8888/cam
+paths:
+  cam:
+    # ISP mainpath (video0) 1080p -> H.264 hardware encode -> mediamtx.
+    # ISP selfpath (video1) scaled in hardware to the 800x480 HDMI screen -> kmssink.
+    # Not a tee: kmssink can't scale 1080p to 800x480 and renegotiates, killing a shared pipeline.
+    # Keep every line at the same indent: extra indent in a folded (>) block inserts newlines.
+    runOnInit: >
+      gst-launch-1.0 -e
+      v4l2src device=/dev/video0
+      ! video/x-raw,format=NV12,width=1920,height=1080,framerate=30/1
+      ! queue ! mpph264enc bps=4000000 gop=30
+      ! h264parse config-interval=-1
+      ! rtspclientsink location=rtsp://localhost:$RTSP_PORT/$MTX_PATH protocols=tcp
+      v4l2src device=/dev/video1
+      ! video/x-raw,format=NV12,width=800,height=480,framerate=30/1
+      ! queue leaky=downstream max-size-buffers=2 ! kmssink sync=false
+    runOnInitRestart: yes
+    # board LED as status light: heartbeat until the stream is online, off while it runs
+    runOnAvailable: sh -c "echo none > /sys/class/leds/board-led/trigger"
+    runOnUnavailable: sh -c "echo heartbeat > /sys/class/leds/board-led/trigger"

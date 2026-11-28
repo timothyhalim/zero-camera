@@ -1,0 +1,16 @@
+#!/bin/sh
+# Save one JPEG from the live stream (hardware decode + encode). Usage: iq-snap [out.jpg]
+# Retries: the first try can miss if the stream just restarted or no keyframe arrived yet.
+OUT=${1:-/tmp/snap.jpg}
+DIR=$(mktemp -d)
+trap 'rm -rf "$DIR"' EXIT
+for try in 1 2 3; do
+  timeout 8 gst-launch-1.0 -q rtspsrc location=rtsp://localhost:8554/cam protocols=tcp \
+    ! rtph264depay ! h264parse ! mppvideodec ! mppjpegenc \
+    ! multifilesink location="$DIR/s%03d.jpg" max-files=1 >/dev/null 2>&1
+  LAST=$(ls "$DIR"/*.jpg 2>/dev/null | tail -1)
+  [ -n "$LAST" ] && mv "$LAST" "$OUT" && echo "$OUT" && exit 0
+  sleep 2
+done
+echo "no frame captured after 3 tries (is mediamtx running?)" >&2
+exit 1

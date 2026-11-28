@@ -1,0 +1,2 @@
+# Let the video group drive the board LED (mediamtx uses it as a stream status light)
+SUBSYSTEM=="leds", KERNEL=="board-led", RUN+="/bin/chgrp video /sys%p/trigger /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/trigger /sys%p/brightness"

@@ -1,0 +1,15 @@
+[Unit]
+Description=rkaiq 3A daemon with live control socket (replaces rkaiq_3A)
+Conflicts=rkaiq_3A.service
+Before=mediamtx.service
+
+[Service]
+ExecStart=/usr/local/bin/aiqd
+# /run/aiqd holds the control socket (socket itself is root:video 0660)
+RuntimeDirectory=aiqd
+RuntimeDirectoryMode=0755
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

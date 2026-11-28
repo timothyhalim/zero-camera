@@ -1,0 +1,19 @@
+[Unit]
+Description=mediamtx IMX415 camera stream
+Wants=network-online.target aiqd.service
+After=network-online.target aiqd.service
+
+[Service]
+User=radxa
+Group=video
+# writable working dir for its auto-generated TLS key/cert
+StateDirectory=mediamtx
+WorkingDirectory=/var/lib/mediamtx
+ExecStart=/usr/local/bin/mediamtx /etc/mediamtx.yml
+Restart=always
+RestartSec=3
+# LED back to heartbeat if mediamtx itself stops or crashes
+ExecStopPost=/bin/sh -c "echo heartbeat > /sys/class/leds/board-led/trigger"
+
+[Install]
+WantedBy=multi-user.target
