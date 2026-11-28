@@ -45,7 +45,7 @@ PAR = "123/130"
 OVERLAYS = ("status", "recdot", "toast", "prev", "next") + tuple(f"b{i}" for i in range(NBUTTONS))
 
 
-FONT = 20  # one text size for every on-screen label
+FONT = 14  # one text size for every on-screen label
 
 
 def ovl(name, v, h, xpad=16, ypad=14, shaded=False):
