@@ -186,4 +186,4 @@ mirrorflip <0|1> <0|1>
 - **Raw capture:** do not stream `rkisp_rawwr0` (`/dev/video2`). On this ISP in normal mode it crashes the kernel driver (NULL dereference in `dmatx_is_stream_stopped`). Raw needs the VICAP path instead (not set up).
 - **Heat:** the board runs at ~84 °C with the camera on (~69 °C idle) and throttles the CPU. Capping CPU/DDR clocks only saves 1-3 °C because the heat comes from the ISP and memory; use a heatsink.
 - **Encoder copy:** the encoder copies each frame (GStreamer logs `gst_dmabuf_memory_get_fd` assertions). Harmless; costs ~20% of one core.
-- **4K:** the sensor runs at 3864x2192@30 and the ISP scales to 1080p; the RK3566 encoder is rated for 1080p60, not 4K.
+- **4K:** the sensor runs at 3864x2192@30 and the ISP scales to 1080p. 4K stills work at full speed, but the RK3566 video encoder (rated 1080p60) only records 4K at ~11 fps (H.265) / ~10 fps (H.264). Measured clips: [overlay README](https://github.com/timothyhalim/radxa-zero-3w-imx-415#reference-videos-and-the-4k-bottleneck).
