@@ -151,6 +151,7 @@ class UI:
         self.loop = loop
         self.pipe, self.el, self.mode = None, {}, None
         self.bar_until = 0.0
+        self.off_until = 0.0  # power off asks for a second tap before this time
         self.toast, self.toast_until = "", 0.0
         self.night = any(line.split() == ["night", "1"] for line in self.read_conf())
         self.rec = None  # recording subprocess
@@ -381,6 +382,11 @@ class UI:
                 pages = max(1, (len(self.files) + 5) // 6)
                 if zone == 0:
                     GLib.idle_add(self.go_live)
+                elif zone == 1 and now < self.off_until:
+                    self.say("Shutting down... unplug when the LED is off", 60)
+                    run_quiet(["sudo", "-n", "systemctl", "poweroff"])
+                elif zone == 1:
+                    self.off_until = now + 3.0
                 elif zone in (2, 3) and pages > 1:
                     self.page = (self.page + (1 if zone == 3 else -1)) % pages
                     GLib.idle_add(self.show_page)
@@ -500,7 +506,8 @@ class UI:
             self.show("status", f"Gallery  {self.page + 1}/{pages}  ({len(self.files)} files)"
                       if self.files else "Gallery  (no files yet)")
             more = pages > 1
-            self.buttons([button("◀ Back"), None, button("◀ Prev") if more else None,
+            off = button("Tap again", True) if now < self.off_until else button("Power off")
+            self.buttons([button("◀ Back"), off, button("◀ Prev") if more else None,
                           button("Next ▶") if more else None])
         else:
             zoom = f"   {self.zoom:.1f}x  (tap: reset)" if self.mode == "photo" and self.zoom > 1.0 else ""
