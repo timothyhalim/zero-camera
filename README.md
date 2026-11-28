@@ -183,7 +183,7 @@ night <0|1>                                    (1 = IR-cut filter out + black an
 ## Notes
 
 - **Sensor address is 0x37**, not the usual 0x1a, on this module.
-- **IR-cut filter** is software-controlled: module pin 5 (IR-CUT) -> Zero 3W CSI pin 18 (`CIF_CLKOUT`) = `GPIO4_C0`, high = filter in (day), low = filter out (night). `aiqd` holds the line, sets day at startup (or what `/etc/aiqd.conf` says), and switches it with the tuning page's **Night mode** (which also turns the picture black and white).
+- **IR-cut filter** is software-controlled: module pin 5 (IR-CUT) -> Zero 3W CSI pin 18 (`CIF_CLKOUT`) = `GPIO4_C0`, high = filter in (day), low = filter out (night). `aiqd` holds the line, sets day at startup (or what `/etc/aiqd.conf` says), and switches it with the tuning page's **Night mode** (which also turns the picture black and white). While `aiqd` drives the pin, the module's manual switch has no effect.
 - **Raw capture:** do not stream `rkisp_rawwr0` (`/dev/video2`). On this ISP in normal mode it crashes the kernel driver (NULL dereference in `dmatx_is_stream_stopped`). Raw needs the VICAP path instead (not set up).
 - **Heat:** the board runs at ~84 °C with the camera on (~69 °C idle) and throttles the CPU. Capping CPU/DDR clocks only saves 1-3 °C because the heat comes from the ISP and memory; use a heatsink.
 - **Encoder copy:** the encoder copies each frame (GStreamer logs `gst_dmabuf_memory_get_fd` assertions). Harmless; costs ~20% of one core.
