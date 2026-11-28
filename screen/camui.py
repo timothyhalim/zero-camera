@@ -41,7 +41,7 @@ GRID = [(20 + c * 260, 50 + r * 165) for r in range(2) for c in range(3)]  # thu
 # The screen's EDID claims 410x260 mm (non-square pixels), so kmssink would shrink the picture
 # to 800x450 and crop the overlay text. Matching pixel aspect (410*480 : 260*800) fills 800x480.
 PAR = "123/130"
-OVERLAYS = ("status", "recdot", "toast") + tuple(f"b{i}" for i in range(NBUTTONS))
+OVERLAYS = ("status", "recdot", "toast", "prev", "next") + tuple(f"b{i}" for i in range(NBUTTONS))
 
 
 def ovl(name, size, v, h, xpad=16, shaded=False):
@@ -52,7 +52,8 @@ def ovl(name, size, v, h, xpad=16, shaded=False):
 # overlays every screen has: status line, REC dot, toast, bottom buttons (left-aligned per zone)
 COMMON = " ! ".join(
     [ovl("status", 14, "top", "left", shaded=True), ovl("recdot", 16, "top", "right"),
-     ovl("toast", 20, "center", "center", shaded=True)]
+     ovl("toast", 20, "center", "center", shaded=True),
+     ovl("prev", 40, "center", "left"), ovl("next", 40, "center", "right")]
     + [ovl(f"b{i}", 22, "bottom", "left", xpad=12 + i * W // NBUTTONS) for i in range(NBUTTONS)])
 LIVE = (f"v4l2src device=/dev/video1 pixel-aspect-ratio={PAR}"
         " ! video/x-raw,format=NV12,width=800,height=480,framerate=30/1"
@@ -104,6 +105,7 @@ class UI:
         self.rec = None  # recording subprocess
         self.rec_start, self.rec_path = 0.0, None
         self.files, self.page, self.last_touch = [], 0, time.monotonic()
+        self.cur = 0  # index in self.files of the photo/video being shown
 
     @staticmethod
     def read_conf():
@@ -183,6 +185,7 @@ class UI:
                 el.set_property("alpha", 0.0)
 
     def open_file(self, f):
+        self.cur = self.files.index(f)
         if f.suffix == ".jpg":
             self.set_pipeline("photo", PHOTO.format(path=f))
             return
@@ -272,7 +275,12 @@ class UI:
         self.last_touch = now
         zone = min(x * NBUTTONS // W, NBUTTONS - 1)
         if self.mode in ("photo", "video"):
-            GLib.idle_add(self.open_gallery)
+            # left quarter: previous file, right quarter: next (wraps), middle: back to the grid
+            if x < W // 4 or x >= W - W // 4:
+                step = -1 if x < W // 4 else 1
+                GLib.idle_add(self.open_file, self.files[(self.cur + step) % len(self.files)])
+            else:
+                GLib.idle_add(self.open_gallery)
         elif self.mode == "gallery":
             if y >= BAR_Y:
                 pages = max(1, (len(self.files) + 5) // 6)
@@ -357,7 +365,11 @@ class UI:
             self.buttons([button("◀ Back"), None, button("◀ Prev") if more else None,
                           button("Next ▶") if more else None])
         else:
-            self.show("status", "Tap to go back")
+            self.show("status", f"{self.cur + 1} / {len(self.files)}    tap middle: back")
+            arrow = "<span background='#000000' bgalpha='55%' foreground='white'> {} </span>"
+            many = len(self.files) > 1
+            self.show("prev", arrow.format("◀") if many else None)
+            self.show("next", arrow.format("▶") if many else None)
             self.buttons([])
         return True  # keep the GLib timeout running
 
