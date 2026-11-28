@@ -1,0 +1,15 @@
+[Unit]
+Description=Touch camera UI on the HDMI screen
+Wants=mediamtx.service
+After=mediamtx.service aiqd.service
+
+[Service]
+User=radxa
+Group=video
+SupplementaryGroups=input
+ExecStart=/usr/bin/python3 /usr/local/bin/camui.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

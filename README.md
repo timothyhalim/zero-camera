@@ -3,7 +3,7 @@
 CCTV-style camera on a **Radxa Zero 3W** (RK3566) with a **Sony IMX415** module:
 
 - 1080p30 H.264 live stream (hardware encoder): WebRTC in a browser, RTSP for VLC/NVRs, HLS
-- Live picture on the HDMI screen (no desktop needed)
+- Live picture on the HDMI screen (no desktop needed), with a touch control bar: Night, Snapshot, Record
 - Live colour tuning from a web page (brightness, contrast, saturation, hue, white balance, mirror/flip)
 - Board LED as status light: blinking until the stream is up, off while it runs, blinking again if it fails
 
@@ -28,6 +28,7 @@ git clone --recursive https://github.com/timothyhalim/zero-camera.git
 | `aiqd/` | 3A daemon (auto exposure / white balance) replacing Rockchip's `rkaiq_3A_server`, plus a live control socket |
 | `streaming/` | mediamtx config + service, udev rule for the hardware codec |
 | `tuning/` | Tuning web page and helpers (`iq-apply`, `iq-snap`) |
+| `screen/` | Touch UI on the HDMI screen (`camui.py`) |
 | `board/` | Board LED status rule |
 
 ## How it fits together
@@ -35,7 +36,7 @@ git clone --recursive https://github.com/timothyhalim/zero-camera.git
 ```
 IMX415 --MIPI 4 lanes--> csi2_dphy0 --> ISP (rkisp)
                                          |- mainpath /dev/video0 1080p NV12 -> mpph264enc -> mediamtx -> WebRTC/RTSP/HLS
-                                         '- selfpath /dev/video1 800x480    -> kmssink   -> HDMI screen
+                                         '- selfpath /dev/video1 800x480    -> camui (text overlays + touch) -> kmssink -> HDMI screen
 aiqd <-- 3A stats/params (/dev/video8, video9) --> ISP;  iq-web --/run/aiqd/aiqd.sock--> aiqd
 ```
 
@@ -141,7 +142,6 @@ sudo install -m644 board/99-board-led.rules /etc/udev/rules.d/ && sudo udevadm t
 sudo systemctl daemon-reload && sudo systemctl enable --now mediamtx
 ```
 
-The HDMI preview size is set for an 800x480 screen in `streaming/mediamtx.yml` (`/dev/video1` caps); change it for other screens.
 
 ### 8. Tuning page (~2 min)
 
@@ -155,7 +155,20 @@ sudo systemctl daemon-reload && sudo systemctl enable --now iq-web
 
 The page has no password: anyone on your LAN can change the tuning. It runs as `radxa`, and its sudo rule only allows restarting `aiqd` and `mediamtx`.
 
-### 9. Clean HDMI screen (optional, ~1 min + reboot)
+### 9. Touch screen UI (~3 min)
+
+For an 800x480 HDMI screen with USB touch (tested: a panel whose touch shows up as `wch.cn USB2IIC_CTP_CONTROL`).
+
+```sh
+sudo apt install -y python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 python3-evdev gstreamer1.0-x
+sudo install -m755 screen/camui.py /usr/local/bin/
+sudo install -m644 screen/camui.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now camui
+```
+
+Tap the screen to show the bar (hides after 5 s): **Night** toggles day/night live, **Snapshot** saves a JPEG and **Record** a 1080p MP4 (copied from the stream, no re-encode) to `~/captures/`. A red `REC mm:ss` shows while recording. For another screen size, change `W, H`, the `/dev/video1` caps and the `pixel-aspect-ratio` in `camui.py` (see the note there).
+
+### 10. Clean HDMI screen (optional, ~1 min + reboot)
 
 Hide the console so only the camera shows. Auto-login moves to tty2 (Ctrl+Alt+F2).
 
@@ -186,5 +199,7 @@ night <0|1>                                    (1 = IR-cut filter out + black an
 - **IR-cut filter** is software-controlled: module pin 5 (IR-CUT) -> Zero 3W CSI pin 18 (`CIF_CLKOUT`) = `GPIO4_C0`, high = filter in (day), low = filter out (night). `aiqd` holds the line, sets day at startup (or what `/etc/aiqd.conf` says), and switches it with the tuning page's **Night mode** (which also turns the picture black and white). While `aiqd` drives the pin, the module's manual switch has no effect.
 - **Raw capture:** do not stream `rkisp_rawwr0` (`/dev/video2`). On this ISP in normal mode it crashes the kernel driver (NULL dereference in `dmatx_is_stream_stopped`). Raw needs the VICAP path instead (not set up).
 - **Heat:** the board runs at ~84 °C with the camera on (~69 °C idle) and throttles the CPU. Capping CPU/DDR clocks only saves 1-3 °C because the heat comes from the ISP and memory; use a heatsink.
+- **HDMI screen path:** the UI draws with `textoverlay` straight onto NV12 (~8% of one core with the bar hidden). Two faster-looking routes fail on this kernel: asking the ISP selfpath for RGB (`XR24`) causes an IOMMU fault that wedges that output until the ISP restarts, and `rgavideoconvert` rejects the camera buffers (`failed to map job info`).
+- **Screen letterbox:** the test screen's EDID reports 410x260 mm, so `kmssink` thinks its pixels are non-square and shrinks the picture to 800x450 (cropping the UI). `camui.py` sets a matching `pixel-aspect-ratio=123/130` on the source to fill 800x480.
 - **Encoder copy:** the encoder copies each frame (GStreamer logs `gst_dmabuf_memory_get_fd` assertions). Harmless; costs ~20% of one core.
 - **4K:** the sensor runs at 3864x2192@30 and the ISP scales to 1080p. 4K stills work at full speed, but the RK3566 video encoder (rated 1080p60) only records 4K at ~11 fps (H.265) / ~10 fps (H.264). Measured clips: [overlay README](https://github.com/timothyhalim/radxa-zero-3w-imx-415#reference-videos-and-the-4k-bottleneck).
